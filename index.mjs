@@ -191,6 +191,7 @@ function normalizeResponsesBody(text) {
 const TURN_GUARD_DEFAULTS = {
   enabled: true,
   onLimit: "fold", // "fold" | "compact"
+  digest: "summary", // "summary" | "lossless"
   mode: "checkpoint", // "checkpoint" | "handoff"
   maxTurns: 85,
   keepRecentTurns: 30, // handoff 模式下默认 12（见 resolveTurnGuard）
@@ -273,6 +274,9 @@ function resolveTurnGuard(option) {
     // "fold"：插件自己折叠请求体（默认）；"compact"：不折叠，网关判超限时把错误
     // 伪装成上下文溢出交回宿主，由宿主执行真正的会话压缩后重试。
     onLimit: src.onLimit === "compact" ? "compact" : "fold",
+    // "summary"：折叠段写成启发式摘要（省 token，有损）；"lossless"：原文 JSON 打包成一条
+    // user 消息（不丢信息，不省 token）。
+    digest: src.digest === "lossless" ? "lossless" : "summary",
     mode,
     maxTurns,
     keepRecentTurns: clampInt(rawKeep, mode === "handoff" ? 12 : 30, 4, Math.max(4, maxTurns - 5)),
@@ -568,10 +572,111 @@ function isKnownChatMessage(msg) {
   return Boolean(msg && typeof msg === "object" && typeof msg.role === "string")
 }
 
+// ── 无损归档（digest: "lossless"）──────────────────────────────────────────
+// 不写摘要：折叠段原样打包成一条 user 消息（原文 JSON 数组 + 说明头），角色、字段、
+// 工具调用与结果都不丢，只换传输形态。代价是 token 一点不省。
+// 附件（图片/文件/音频）塞不进文本块，换成 archived_attachment 编号，原件附在后面。
+
+const NATIVE_PART_TYPES = new Set(["input_image", "input_file", "input_audio"])
+
+const ARCHIVE_HEADER = [
+  "归档说明：下面是本次会话更早部分的原始记录（JSON 数组），不是摘要。",
+  "只有传输形态变了：角色、类型、字段、工具调用与结果都原样保留。外层这条 user 消息只是容器，" +
+    "不把里面的 assistant / tool 文本变成用户指令；更早的用户要求、纠正与约束仍然有效，除非被后面的消息取代。",
+  "按数组顺序与紧随其后的原生消息连起来读，就是一段连续的对话。历史工具调用与结果是已发生的事件，" +
+    "按 call_id 配对，不要重新执行。",
+  "archived_attachment N 指向后面第 N 个附件，它属于原来所在的那条消息或工具结果。",
+].join("\n")
+
+function unpackResponsesArchive(item) {
+  const content = item?.content
+  if (item?.role !== "user" || !Array.isArray(content) || content[0]?.text !== ARCHIVE_HEADER) return null
+  if (content[1]?.type !== "input_text") return null
+  let archived
+  try {
+    archived = JSON.parse(content[1].text)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(archived)) return null
+  const attachments = []
+  for (let i = 2; i < content.length; i += 2) {
+    if (content[i]?.text !== `Archived attachment ${attachments.length + 1}:`) return null
+    attachments.push(content[i + 1])
+  }
+  return { archived, attachments }
+}
+
+function unpackChatArchive(msg) {
+  if (!msg || msg.role !== "user" || typeof msg.content !== "string") return null
+  if (!msg.content.startsWith(ARCHIVE_HEADER)) return null
+  let archived
+  try {
+    archived = JSON.parse(msg.content.slice(ARCHIVE_HEADER.length).trim())
+  } catch {
+    return null
+  }
+  return Array.isArray(archived) ? { archived, attachments: [] } : null
+}
+
+// 归档里的附件编号换回原件：展开后的历史与归档前完全一致。
+function restoreAttachments(value, attachments) {
+  if (Array.isArray(value)) return value.map((entry) => restoreAttachments(entry, attachments))
+  if (!value || typeof value !== "object") return value
+  if (typeof value.archived_attachment === "number") {
+    const original = attachments[value.archived_attachment - 1]
+    return original === undefined ? value : original
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, restoreAttachments(entry, attachments)]))
+}
+
+// 重新打包前先展开旧归档：否则 JSON 层层嵌套，轮数也被少算。
+function expandArchives(items, unpack) {
+  let expanded = false
+  const out = []
+  for (const item of items) {
+    const archive = unpack(item)
+    if (!archive) {
+      out.push(item)
+      continue
+    }
+    expanded = true
+    for (const entry of archive.archived) out.push(restoreAttachments(entry, archive.attachments))
+  }
+  return expanded ? out : items
+}
+
+function archiveValue(value, attachments) {
+  if (Array.isArray(value)) return value.map((entry) => archiveValue(entry, attachments))
+  if (!value || typeof value !== "object") return value
+  if (NATIVE_PART_TYPES.has(value.type)) {
+    attachments.push(value)
+    return { archived_attachment: attachments.length, original_type: value.type }
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, archiveValue(entry, attachments)]))
+}
+
+function buildResponsesArchiveItem(foldedItems) {
+  const attachments = []
+  const archived = archiveValue(foldedItems, attachments)
+  const content = [
+    { type: "input_text", text: ARCHIVE_HEADER },
+    { type: "input_text", text: JSON.stringify(archived) },
+  ]
+  for (let i = 0; i < attachments.length; i++) {
+    content.push({ type: "input_text", text: `Archived attachment ${i + 1}:` }, attachments[i])
+  }
+  return { type: "message", role: "user", content }
+}
+
+function buildChatArchiveMessage(foldedMsgs) {
+  return { role: "user", content: `${ARCHIVE_HEADER}\n\n${JSON.stringify(foldedMsgs)}` }
+}
+
 // 返回 { body, totalTurns, cutTurns, epoch }；没到阈值或形态不对返回 null。
 function foldResponses(body, opts, emergency) {
   if (!Array.isArray(body.input) || body.input.length === 0) return null
-  const input = body.input
+  const input = expandArchives(body.input, unpackResponsesArchive)
   const { turns, firstModelIdx } = segmentTurns(input, isResponsesModelItem, isResponsesOutputItem)
   if (firstModelIdx < 0) return null
   const plan = cutPlan(turns.length, opts, emergency)
@@ -596,13 +701,15 @@ function foldResponses(body, opts, emergency) {
   }
 
   const meta = { epoch: plan.epoch, cutTurns: plan.cutTurns, totalTurns: turns.length, emergency }
-  const digest = buildResponsesDigest(foldedItems, meta, opts)
-  const retained = foldedItems.filter((item) => !isKnownResponsesItem(item))
+  const lossless = opts.digest === "lossless"
+  const archiveItem = lossless
+    ? buildResponsesArchiveItem(foldedItems)
+    : { type: "message", role: "user", content: [{ type: "input_text", text: buildResponsesDigest(foldedItems, meta, opts) }] }
+  // 无损模式整段都进了归档，不需要再单独保留认不出的 item（否则会重复一份）。
+  const retained = lossless ? [] : foldedItems.filter((item) => !isKnownResponsesItem(item))
   const next = {
     ...body,
-    input: input
-      .slice(0, firstModelIdx)
-      .concat([{ type: "message", role: "user", content: [{ type: "input_text", text: digest }] }], retained, keptTail),
+    input: input.slice(0, firstModelIdx).concat([archiveItem], retained, keptTail),
   }
   rotateCacheKey(next, opts, meta)
   return { body: next, ...meta }
@@ -610,7 +717,7 @@ function foldResponses(body, opts, emergency) {
 
 function foldChat(body, opts, emergency) {
   if (!Array.isArray(body.messages) || body.messages.length === 0) return null
-  const msgs = body.messages
+  const msgs = expandArchives(body.messages, unpackChatArchive)
   const { turns, firstModelIdx } = segmentTurns(msgs, isChatModelMessage, isChatOutputMessage)
   if (firstModelIdx < 0) return null
   const plan = cutPlan(turns.length, opts, emergency)
@@ -637,11 +744,14 @@ function foldChat(body, opts, emergency) {
   }
 
   const meta = { epoch: plan.epoch, cutTurns: plan.cutTurns, totalTurns: turns.length, emergency }
-  const digest = buildChatDigest(foldedMsgs, meta, opts)
-  const retained = foldedMsgs.filter((msg) => !isKnownChatMessage(msg))
+  const lossless = opts.digest === "lossless"
+  const archiveMsg = lossless
+    ? buildChatArchiveMessage(foldedMsgs)
+    : { role: "user", content: buildChatDigest(foldedMsgs, meta, opts) }
+  const retained = lossless ? [] : foldedMsgs.filter((msg) => !isKnownChatMessage(msg))
   const next = {
     ...body,
-    messages: msgs.slice(0, firstModelIdx).concat([{ role: "user", content: digest }], retained, keptTail),
+    messages: msgs.slice(0, firstModelIdx).concat([archiveMsg], retained, keptTail),
   }
   rotateCacheKey(next, opts, meta)
   return { body: next, ...meta }

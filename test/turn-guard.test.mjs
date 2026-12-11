@@ -268,6 +268,79 @@ test("loader：网关原文里的轮数不是 100 时同样识别（实测报过
   }
 })
 
+test("无损归档：折叠段原样打包成一条 user 消息，往返后与原始请求体一致", () => {
+  const original = responsesBody(100)
+  const out = JSON.parse(prepareRequestBody(JSON.stringify(original), resolveTurnGuard({ digest: "lossless" })))
+  const items = out.input
+  const archive = items[1]
+
+  expect(archive.role).toBe("user")
+  expect(archive.content[0].text).toContain("不是摘要")
+  const archived = JSON.parse(archive.content[1].text)
+  expect(Array.isArray(archived)).toBe(true)
+  // 前缀 + 归档 + 尾部 拼回去必须逐项等于原请求体：一条信息都不丢。
+  expect([items[0], ...archived, ...items.slice(2)]).toEqual(original.input)
+  // 归档段不再是模型输出，轮数只剩保留段。
+  expect(callIds(items).length).toBe(45)
+  expect(out.prompt_cache_key).toBe("sess-ep1")
+})
+
+test("无损归档：附件换成编号、原件附在后面", () => {
+  const body = responsesBody(100)
+  const image = { type: "input_image", image_url: "data:image/png;base64,AAAA" }
+  body.input[5].content.push(image) // 折叠段里的一条 user 消息
+
+  const archive = JSON.parse(prepareRequestBody(JSON.stringify(body), resolveTurnGuard({ digest: "lossless" }))).input[1]
+  expect(archive.content).toHaveLength(4)
+  expect(archive.content[2]).toEqual({ type: "input_text", text: "Archived attachment 1:" })
+  expect(archive.content[3]).toEqual(image)
+
+  const archived = JSON.parse(archive.content[1].text)
+  expect(JSON.stringify(archived)).toContain('"archived_attachment":1')
+  expect(JSON.stringify(archived)).not.toContain("base64")
+})
+
+test("无损归档：重新打包先展开旧归档，不嵌套", () => {
+  const opts = resolveTurnGuard({ digest: "lossless" })
+  const folded = prepareRequestBody(JSON.stringify(responsesBody(100)), opts)
+  // 紧急路径会对已经折叠过的请求体再折一次。
+  const again = JSON.parse(prepareRequestBody(folded, opts, true)).input
+  const archived = JSON.parse(again[1].content[1].text)
+
+  expect(JSON.stringify(archived)).not.toContain("归档说明")
+  expect(archived.some((it) => it.type === "function_call")).toBe(true)
+  expect(callIds(again)).toHaveLength(12)
+})
+
+test("无损归档：认不出的 item 只进归档，不重复保留", () => {
+  const body = responsesBody(100)
+  body.input.splice(3, 0, { type: "item_reference", id: "msg_1" })
+  const items = JSON.parse(prepareRequestBody(JSON.stringify(body), resolveTurnGuard({ digest: "lossless" }))).input
+
+  expect(items.some((it) => it.type === "item_reference")).toBe(false)
+  expect(items[1].content[1].text).toContain("item_reference")
+})
+
+test("无损归档：chat 形态同样往返一致", () => {
+  const original = chatBody(100)
+  const out = JSON.parse(prepareRequestBody(JSON.stringify(original), resolveTurnGuard({ digest: "lossless" })))
+  const archive = out.messages[1]
+
+  expect(archive.role).toBe("user")
+  expect(archive.content.startsWith("归档说明")).toBe(true)
+  const archived = JSON.parse(archive.content.slice(archive.content.indexOf("\n\n[") + 2))
+  expect([out.messages[0], ...archived, ...out.messages.slice(2)]).toEqual(original.messages)
+})
+
+test("digest 默认是摘要，lossless 才归档", () => {
+  expect(resolveTurnGuard().digest).toBe("summary")
+  expect(resolveTurnGuard({ digest: "lossless" }).digest).toBe("lossless")
+  expect(resolveTurnGuard({ digest: "nonsense" }).digest).toBe("summary")
+
+  const summary = JSON.parse(prepareRequestBody(JSON.stringify(responsesBody(100)), resolveTurnGuard())).input[1]
+  expect(summary.content[0].text).toContain("turn-guard-checkpoint")
+})
+
 test("交宿主的记录按 模型 + 轮数 + 首条 user 文本 区分", () => {
   expect(conversationKey(JSON.stringify(responsesBody(40)))).not.toBe(conversationKey(JSON.stringify(responsesBody(41))))
   const other = responsesBody(40)
