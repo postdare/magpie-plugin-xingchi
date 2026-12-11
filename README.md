@@ -22,6 +22,12 @@ magpie plugin add ./magpie-plugin-xingchi
 
 之后模型以 `xingchi/gpt-5.6` 这样的 id 出现。
 
+## 设置页
+
+插件带一个「轮次守护」设置页（Magpie 左侧导航），可调启用、超限处理方式、折叠段写法、阈值、
+保留策略与日志。页面保存是**读 → 只改 `turnGuard` → 整体写回**，其他插件选项（`userAgent` /
+`baseUrl`）原样保留；命令行改选项的注意事项见「选 UA」一节。
+
 ## 选 UA
 
 网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」。

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>轮次守护 · 星驰</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="hero-text">
+        <h1>轮次守护 <span id="status-pill" class="pill">已启用</span></h1>
+        <p class="subtitle">
+          网关一个会话满 100 轮就报 400。插件在请求发出去之前数模型回复块数，超阈值就折叠早期历史；
+          客户端本地历史一个字节都不动。
+        </p>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="enabled" checked>
+        <span>启用守护</span>
+      </label>
+    </header>
+
+    <section class="card">
+      <h2>超限时怎么办</h2>
+      <fieldset>
+        <legend class="visually-hidden">超限处理方式</legend>
+        <label class="choice">
+          <input type="radio" name="onLimit" value="fold" checked>
+          <span>
+            <b>插件自己折叠</b>
+            把早期轮次折叠后重发，对宿主无感；折叠也救不回来时再交给宿主压缩。
+          </span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="onLimit" value="compact">
+          <span>
+            <b>交给宿主压缩</b>
+            不折叠，请求原样发出；网关判超限时把错误伪装成「上下文太长」，让宿主压缩会话后重试。
+          </span>
+        </label>
+      </fieldset>
+      <p class="hint" id="compact-hint" hidden>
+        走这条路要宿主侧把 <code>compaction.methodOrder</code> 设成 <code>soft</code> 优先：
+        默认顺序里的 <code>shake</code> 不减少轮数，压缩完重试还会撞上限。
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>折叠段写成什么</h2>
+      <fieldset>
+        <legend class="visually-hidden">折叠段内容</legend>
+        <label class="choice">
+          <input type="radio" name="digest" value="summary" checked>
+          <span>
+            <b>摘要</b>
+            结构化摘要：用户指令、涉及文件、阶段结论、工具调用记录。省 token，早期细节有损。
+          </span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="digest" value="lossless">
+          <span>
+            <b>无损归档</b>
+            原文 JSON 打包成一条消息，一条信息不丢；token 一点不省。
+          </span>
+        </label>
+      </fieldset>
+    </section>
+
+    <section class="card">
+      <h2>阈值</h2>
+      <div class="grid">
+        <div class="field">
+          <label for="max-turns">触发轮数（20–98）</label>
+          <input type="number" id="max-turns" min="20" max="98" step="1" value="85">
+          <p class="hint">网关硬上限是 100，默认 85 留出余量。</p>
+        </div>
+        <div class="field">
+          <label for="keep-recent">保留最近轮数</label>
+          <input type="number" id="keep-recent" min="4" step="1" value="30">
+          <p class="hint" id="keep-hint">折叠后原样保留的完整轮数。</p>
+        </div>
+        <div class="field">
+          <label for="emergency-keep">紧急折叠保留轮数（2–60）</label>
+          <input type="number" id="emergency-keep" min="2" max="60" step="1" value="12">
+          <p class="hint">网关已经报超限时用。</p>
+        </div>
+        <div class="field">
+          <label for="max-digest">摘要长度上限（2000–60000）</label>
+          <input type="number" id="max-digest" min="2000" max="60000" step="500" value="18000">
+          <p class="hint">无损归档不受这个上限约束。</p>
+        </div>
+      </div>
+
+      <fieldset>
+        <legend>保留策略</legend>
+        <label class="choice">
+          <input type="radio" name="mode" value="checkpoint" checked>
+          <span>
+            <b>锚点分段</b>
+            固定步长分段，同段内前缀不变，能命中上游缓存。
+          </span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="mode" value="handoff">
+          <span>
+            <b>轻量交接</b>
+            默认只保留最近 12 轮，摘要标记为会话交接单。
+          </span>
+        </label>
+      </fieldset>
+
+      <div class="checks">
+        <label><input type="checkbox" id="rotate-cache-key" checked> 折叠后轮换 <code>prompt_cache_key</code></label>
+        <label><input type="checkbox" id="log"> 每个请求打一行日志（排查用）</label>
+      </div>
+    </section>
+
+    <footer class="actions">
+      <span id="toast" class="toast" role="status" aria-live="polite"></span>
+      <button type="button" id="reset">恢复默认</button>
+      <button type="button" id="save" class="primary">保存</button>
+    </footer>
+    <p class="hint">本页只改 <code>turnGuard</code>，其他插件选项（如 userAgent）原样保留。</p>
+  </main>
+</body>
+</html>

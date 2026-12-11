@@ -4,7 +4,7 @@
   "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "README.md", "LICENSE", "icon.svg"],
+  "files": ["index.mjs", "README.md", "LICENSE", "icon.svg", "page/index.html", "page/app.js", "page/style.css"],
   "keywords": ["opencode", "opencode-plugin", "magpie", "xingchi", "provider", "magpie-plugin"],
   "license": "MIT",
   "repository": {
@@ -22,6 +22,29 @@
       "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents.",
       "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关，供编程客户端使用。"
     },
-    "maxConcurrency": 4
+    "maxConcurrency": 4,
+    "page": {
+      "title": "Turn Guard",
+      "titles": {
+        "zh": "轮次守护",
+        "zh-TW": "輪次守護"
+      },
+      "file": "page/index.html",
+      "icon": "icon.svg"
+    },
+    "options": {
+      "turnGuard": {
+        "enabled": true,
+        "onLimit": "fold",
+        "digest": "summary",
+        "mode": "checkpoint",
+        "maxTurns": 85,
+        "keepRecentTurns": 30,
+        "emergencyKeepTurns": 12,
+        "maxDigestChars": 18000,
+        "rotateCacheKey": true,
+        "log": false
+      }
+    }
   }
 }
