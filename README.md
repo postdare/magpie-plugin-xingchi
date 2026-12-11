@@ -3,7 +3,7 @@
 星驰 API 网关（<https://api.xingchiapi.com>）的 magpie / OpenCode 供应商插件。
 
 网关是 OpenAI Responses 兼容的编程客户端网关，只放行已知的编程客户端；插件负责
-两件网关特有的事：**User-Agent 白名单**和**Responses 协议改写**。
+三件网关特有的事：**User-Agent 白名单**、**Responses 协议改写**和**单会话轮次上限**。
 
 ## 安装
 
@@ -104,9 +104,104 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 | `store: true` 无链可用 | 强制 `store: false`，每轮全量回放上下文 |
 | `input` 数组里的 `system` / `developer` 角色被丢弃；只发这些角色时上游报 `One of "input" or "previous_response_id" … must be provided` | 提升为 `instructions`；若 input 里只剩 system，则降级成一条 user 消息 |
 
-`chat/completions` 形态的请求体（含 `messages`）原样放行。
+`chat/completions` 形态的请求体（含 `messages`）不做协议改写，只参与下面的轮次折叠。
 
-### 3. 按模型的上游通道（能力实测，不写死）
+### 3. 单会话轮次上限（100 轮）
+
+网关对单个会话的模型回复轮数有硬上限：按请求体里**连续的模型输出块**无状态计数
+（一段连续的 `reasoning` / `function_call` / assistant 消息算一轮），满 100 轮直接回
+`HTTP 400：当前会话模型已回复 100 轮`。客户端自带的压缩只按 token 阈值触发，
+工具密集的长任务往往先撞上轮数红线。
+
+> 实测（2026-12-11，`gpt-6.1-sol`）：
+>
+> - 按请求体里**连续的模型输出块**计数，不按 item 个数——一轮里同时有 `reasoning` +
+>   assistant 消息 + `function_call`（3 个模型项）仍只算一轮。
+> - 只有 `reasoning` 的块、`function_call` + `function_call_output` 的块，也各算一轮。
+> - 99 轮放行，100 轮即 400；计数按请求体**无状态**计算（先发 100 轮被拒，紧接着发小请求体
+>   照常通过网关的轮次检查）。
+> - 原文里的轮数**不一定等于请求体里的轮数**：110 / 120 / 150 轮的请求体都报「已回复 105 轮」
+>   （网关疑似只在截断后的窗口里计数）。插件的匹配不写死 100，`已回复 N 轮` 任意 N 都认。
+> - 原文：`当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，
+>   或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns.`
+>
+> 插件的计数与之一致，但仍然不依赖它精确——数错了有下面的 400 兜底与升级链。
+
+插件在 `auth.loader` 的 `fetch` 里、出网关之前处理，只改**发出去的请求体副本**，
+客户端本地历史与会话文件一个字节都不动：
+
+- **主动折叠**：轮数超过 `maxTurns`（默认 85）时，把最早的若干轮折叠成一段结构化摘要
+  （全部用户指令、已涉及文件、阶段性结论、最近的工具调用与结果），原样保留最近
+  `keepRecentTurns`（默认 30）轮完整工具上下文与初始任务。
+- **固定步长分段**：步长 = `maxTurns - keepRecentTurns`（默认 55），同一段内后续请求的
+  折叠前缀逐字节一致，上游 Prompt Cache 仍能命中；折叠后 `prompt_cache_key` 追加
+  `-ep<段号>`，避免与旧前缀的缓存条目冲突。
+- **配对不破**：切点落在"工具输出之后"，保留段里不会出现调用已折叠、输出还在的孤儿
+  `call_id`（这类输出挪进摘要），也不会把未闭合的调用留在保留段。
+- **被动兜底**：网关仍回 400 且报文含轮数上限文案时，只保留最近 `emergencyKeepTurns`
+  （默认 12）轮紧急折叠并重试一次——阈值没拦住、或会话本来就卡在 100 轮的，直接点
+  重试即可复活。
+- **升级链**：折叠重试后网关**仍**判超限（网关按会话而不是按请求体计数时，折叠请求体
+  无解），或已经没得可折了 → 插件把这次 400 伪装成上下文溢出
+  （`code: context_length_exceeded`，message 含 `reduce the length of the messages`）
+  交回宿主，由宿主压缩会话后重试。宿主认不出来时用户只看到这条 400（message 里带网关
+  原文），不破坏任何状态。
+- **同一段历史只交宿主一次**：记录键 = 模型 + 轮数 + 首条 user 文本（不用
+  `prompt_cache_key`——插件自己会改写它，宿主也可能不下发）。宿主不认这个错、或压缩没降
+  轮数而原样重试时，再交只会空转，此时退回紧急折叠（折叠不了就交回网关的真实 400）。宿主
+  真的压缩过（轮数下降）就会换键，可以再交。记录 TTL 30 分钟、上限 500 条，超出淘汰最旧。
+
+Responses（`input`）与 chat completions（`messages`）两种形态都折叠。
+
+#### 走宿主压缩时宿主侧必须配好
+
+升级链与 `onLimit: "compact"` 都依赖宿主把这条错误判成 context overflow 并**真正减少
+轮数**。omp 的溢出恢复按 `compaction.methodOrder` 走（默认
+`remote, snapcompact, handoff, shake, soft`），其中：
+
+| 方法 | 溢出恢复时能否降轮数 |
+| --- | --- |
+| `remote` | 对本网关不适用（V2 需 `openai-responses` + `remoteCompaction.v2StreamingEnabled`；V1 `/responses/compact` 限 OpenAI / Codex / Bedrock，自定义网关未验证） |
+| `snapcompact` | 自动压缩要求当前模型支持图片输入；本插件的模型是 text-only，会被跳过 |
+| `handoff` | 溢出恢复时被跳过（它的请求会复用溢出的输入） |
+| `shake` | 只把工具结果/大块替换成 `local://N.log` 引用、删旧推理块——**不降轮数**，按 token 达标就算成功，重试会再次撞 100 轮 |
+| `soft` | LLM 摘要，历史换成一条压缩条目，**轮数真的下降** |
+
+所以要让这条路有效，宿主侧把摘要法放在前面，例如：
+
+```yaml
+compaction:
+  methodOrder: [soft]
+```
+
+（`soft` 之外的顺序也可以，但必须保证 `shake` 不是最后一个能跑通的方法。）另外溢出恢复
+会**先试 context promotion**：配置了更大上下文的模型时宿主会切模型而不是压缩。
+
+插件没有给 provider 配 `remoteCompaction`：网关是否提供原生压缩端点未经证实，需要网关
+原文/文档才能决定。
+
+```sh
+# 关闭
+magpie plugin options magpie-plugin-xingchi '{"turnGuard":false}'
+
+# 改阈值 / 切到轻量交接模式（默认只保留最近 12 轮，摘要标记为会话交接单）
+magpie plugin options magpie-plugin-xingchi '{"turnGuard":{"maxTurns":80,"keepRecentTurns":25}}'
+magpie plugin options magpie-plugin-xingchi '{"turnGuard":{"mode":"handoff"}}'
+```
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关；`"turnGuard": false` 等价于 `enabled: false` |
+| `onLimit` | `"fold"` | `"fold"`：插件自己折叠请求体；`"compact"`：**不折叠**，请求原样发出，网关判超限时把 400 伪装成上下文溢出（`context_length_exceeded`）交回宿主，由宿主执行真正的会话压缩后重试 |
+| `mode` | `"checkpoint"` | `"handoff"` 时默认只保留最近 12 轮 |
+| `maxTurns` | `85` | 触发折叠的轮数（20–98） |
+| `keepRecentTurns` | `30` | 折叠后原样保留的最近轮数（4 – `maxTurns-5`） |
+| `emergencyKeepTurns` | `12` | 网关已报超限时紧急折叠保留的轮数 |
+| `maxDigestChars` | `18000` | 摘要长度上限（2000–60000） |
+| `rotateCacheKey` | `true` | 折叠后轮换 `prompt_cache_key` |
+| `log` | `false` | 排查用：**每条路径**都打一行（计数多少轮 / 是否折叠 / 解析失败 / 已关闭 / 未识别形态）。一行都没有 = 请求根本没走插件的 `auth.loader.fetch` |
+
+### 4. 按模型的上游通道（能力实测，不写死）
 
 网关按模型分上游账号池，**池子会变**：
 
@@ -134,7 +229,7 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 探测结果按（网关, key, 模型）缓存 6 小时，最多 4 个并发——账号池不会几分钟一变，
 不必每次登录都重打一轮。
 
-### 4. 其他已验证事实
+### 5. 其他已验证事实
 
 - 工具调用：Responses 的 `function_call` / `function_call_output` 与 chat 的
   `tool_calls` / `tool` 角色都正常；`strict: true` 也被接受。
@@ -166,6 +261,6 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 ## 自行测试
 
 ```sh
-bun test                                        # 单元：UA 选择、请求体改写、能力探测分类
+bun test                                        # 单元：UA 选择、请求体改写、轮次折叠、能力探测分类
 XINGCHI_API_KEY=sk-… bun run scripts/smoke.mjs   # 打真实网关
 ```
