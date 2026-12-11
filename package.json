@@ -24,10 +24,10 @@
     },
     "maxConcurrency": 4,
     "page": {
-      "title": "Turn Guard",
+      "title": "Xingchi Turn Guard",
       "titles": {
-        "zh": "轮次守护",
-        "zh-TW": "輪次守護"
+        "zh": "星驰轮次守护",
+        "zh-TW": "星馳輪次守護"
       },
       "file": "page/index.html",
       "icon": "icon.svg"

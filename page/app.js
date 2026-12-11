@@ -1,4 +1,4 @@
-// 轮次守护设置页。宿主通过 _magpie/bridge.js 注入全局 magpie：
+// 星驰轮次守护设置页。宿主通过 _magpie/bridge.js 注入全局 magpie：
 //   await magpie.ready
 //   magpie.options.get()  → 当前整包选项
 //   magpie.options.set(整包)
