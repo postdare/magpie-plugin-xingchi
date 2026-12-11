@@ -28,6 +28,34 @@ magpie plugin add ./magpie-plugin-xingchi
 保留策略与日志。页面保存是**读 → 只改 `turnGuard` → 整体写回**，其他插件选项（`userAgent` /
 `baseUrl`）原样保留；命令行改选项的注意事项见「选 UA」一节。
 
+## 每日签到
+
+签到接口在面板 `https://api.xingchiapi.com/api/v1/user/checkin`，鉴权走**网页登录的 JWT**；
+拿 API key 去调会被判 `INVALID_TOKEN`（实测）。宿主每个北京日为每个已登录账号调一次
+`auth.checkin`，结果显示在账号卡片上。
+
+登录方式：`magpie plugin login xingchi` 选「**Xingchi 网页令牌（可自动签到）**」，填三项：
+
+| 字段 | 说明 |
+| --- | --- |
+| 网页 access_token | 浏览器登录 `xingchiapi.com` 后，`localStorage.auth_token` |
+| refresh_token（可选） | `localStorage.refresh_token`，用于自动续期 |
+| API key（必填） | 发网关请求用；签到本身不用它 |
+
+流程：查状态 → 没签就领取；已签或重复领取按已签处理；站点没开签到活动返回 inactive；
+面板回 401 时用 refresh_token 续期一次并把新令牌写回账号，续不了就提示重新登录。
+只用 API key 登录的账号没有网页令牌，签到直接返回 inactive，不发任何请求。
+
+关闭自动签到（选项是整包覆盖写，按「选 UA」那节的读 → 改 → 写回改）：
+
+```sh
+opts=$(magpie plugin list --json | jq -c '.plugins[] | select(.spec | test("magpie-plugin-xingchi")) | .options // {}')
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.checkinEnabled = false')"
+```
+
+没做的：浏览器自动登录（CDP 开窗口登录）、在面板里自动挑/建 API key——这两项要额外依赖和
+写面板数据，需要时再加。
+
 ## 选 UA
 
 网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」。

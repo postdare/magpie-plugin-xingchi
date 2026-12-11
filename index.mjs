@@ -1011,6 +1011,206 @@ async function mapWithLimit(items, limit, fn) {
   await Promise.all(workers)
 }
 
+// ── 每日签到（面板 JWT）────────────────────────────────────────────────────
+// 签到接口在面板 /api/v1/user/checkin 下，鉴权走网页登录的 JWT；拿 API key 调会被判
+// INVALID_TOKEN（实测）。宿主每个北京日为每个已登录账号调一次 auth.checkin。
+
+const PANEL_TIMEOUT_MS = 10000
+
+function panelBaseFrom(baseUrl) {
+  const trimmed = String(baseUrl ?? "").replace(/\/+$/, "")
+  return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed
+}
+
+function panelTokenOf(auth) {
+  return String(auth?.panelToken ?? auth?.metadata?.panelToken ?? auth?.metadata?.accessToken ?? "").trim()
+}
+
+function panelRefreshTokenOf(auth) {
+  return String(auth?.refresh ?? auth?.metadata?.refreshToken ?? "").trim()
+}
+
+// 面板响应是 {code, message, reason, data} 包一层；code 为 0 或缺省才算成功。
+async function panelRequest(panelBase, path, { token, method = "GET", body, ua } = {}) {
+  const headers = { accept: "application/json" }
+  if (token) headers.authorization = `Bearer ${token}`
+  if (ua) headers["user-agent"] = ua
+  if (body !== undefined) headers["content-type"] = "application/json"
+  const res = await fetch(`${panelBase}/api/v1${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(PANEL_TIMEOUT_MS),
+  })
+  const text = await res.text()
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = undefined
+  }
+  const envelope = parsed && typeof parsed === "object" ? parsed : {}
+  return {
+    status: res.status,
+    ok: res.ok,
+    code: envelope.code,
+    data: "data" in envelope ? envelope.data : parsed,
+    reason: envelope.reason,
+    message: envelope.message,
+  }
+}
+
+function panelSucceeded(res) {
+  return res.ok && (res.code === undefined || res.code === 0)
+}
+
+async function refreshPanelSession(panelBase, refreshToken, ua) {
+  if (!refreshToken) return null
+  try {
+    const res = await panelRequest(panelBase, "/auth/refresh", { method: "POST", body: { refresh_token: refreshToken }, ua })
+    if (!panelSucceeded(res)) return null
+    const accessToken = res.data?.access_token
+    if (typeof accessToken !== "string" || !accessToken) return null
+    return { accessToken, refreshToken: res.data?.refresh_token ?? refreshToken }
+  } catch {
+    return null
+  }
+}
+
+// 续期后的令牌写回账号；宿主没给写回通道就不写，调用方不因此失败。
+async function persistPanelTokens(input, auth, next) {
+  const updated = {
+    ...auth,
+    metadata: { ...(auth?.metadata ?? {}), accessToken: next.accessToken, panelToken: next.accessToken, refreshToken: next.refreshToken },
+  }
+  try {
+    if (typeof input?.client?.auth?.set === "function") {
+      await input.client.auth.set({ path: { id: PROVIDER }, body: updated })
+    } else if (typeof input?.setAuth === "function") {
+      await input.setAuth(updated)
+    } else if (typeof input?.auth?.set === "function") {
+      await input.auth.set({ path: { id: PROVIDER }, body: updated })
+    }
+  } catch {}
+}
+
+function checkinStatusVerdict(status) {
+  if (!status || typeof status !== "object") return "invalid"
+  if (status.enabled === false) return "inactive"
+  if (status.claimed_today === true || status.checked_in === true || status.can_checkin === false) return "done"
+  return "claim"
+}
+
+function alreadyClaimed(reason, message) {
+  return reason === "CHECKIN_ALREADY_CLAIMED" || /已签|already/i.test(String(message ?? ""))
+}
+
+// 查状态 → 没签就领 → 映射成宿主要的 outcome（inactive / done / claimed / failed）。
+async function runPanelCheckin({ panelBase, ua, auth, input }) {
+  let token = panelTokenOf(auth)
+  if (!token) return { outcome: "inactive", message: "该账号没有网页令牌，无法签到：请用「Xingchi 网页令牌」方式登录" }
+
+  const read = () => panelRequest(panelBase, "/user/checkin", { token, ua })
+  let state
+  try {
+    state = await read()
+  } catch (err) {
+    return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
+  }
+  if (state.status === 401) {
+    const renewed = await refreshPanelSession(panelBase, panelRefreshTokenOf(auth), ua)
+    if (!renewed) return { outcome: "failed", message: "网页会话已过期且无法续期，请重新登录（magpie plugin login xingchi）" }
+    token = renewed.accessToken
+    await persistPanelTokens(input, auth, renewed)
+    try {
+      state = await read()
+    } catch (err) {
+      return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
+    }
+  }
+  if (!panelSucceeded(state)) return { outcome: "failed", message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}` }
+
+  const status = state.data && typeof state.data === "object" ? state.data : {}
+  const verdict = checkinStatusVerdict(status)
+  if (verdict === "invalid") return { outcome: "failed", message: "签到状态返回异常" }
+  if (verdict === "inactive") return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
+  if (verdict === "done") {
+    const total = typeof status.total_count === "number" ? status.total_count : undefined
+    return {
+      outcome: "done",
+      ...(typeof status.streak === "number" ? { streak: status.streak } : {}),
+      message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
+    }
+  }
+
+  let claim
+  try {
+    claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
+  } catch (err) {
+    return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
+  }
+  if (alreadyClaimed(claim.reason, claim.message)) return { outcome: "done", message: "今天已经签过到了" }
+  if (!panelSucceeded(claim)) return { outcome: "failed", message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}` }
+
+  const amount = Number(claim.data?.amount ?? status.amount)
+  const result = {
+    outcome: "claimed",
+    ...(Number.isFinite(amount) ? { credit: amount } : {}),
+    message: `签到成功，获得 ${Number.isFinite(amount) ? amount : 0} 额度`,
+  }
+  if (typeof status.next_claim_at === "string" && status.next_claim_at) result.until = status.next_claim_at
+  return result
+}
+
+// 账号标识：面板 /auth/me 不给 email 时用令牌指纹（只留前 16 位十六进制，不存令牌本身），
+// 同一令牌重登得到同一个 id，多账号不会撞在一起。
+async function tokenFingerprintId(token) {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(token)))
+    const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
+    return `token-${hex.slice(0, 16)}`
+  } catch {
+    return undefined
+  }
+}
+
+// 网页令牌登录：签到要面板 JWT，发请求要 API key，两者都要填。
+function tokenLoginMethod({ panelBase, ua }) {
+  return {
+    type: "api",
+    label: "Xingchi 网页令牌（可自动签到）",
+    prompts: [
+      { type: "password", key: "accessToken", message: "网页 access_token", placeholder: "localStorage 的 auth_token" },
+      { type: "password", key: "refreshToken", message: "refresh_token（可选，用于自动续期）", placeholder: "localStorage 的 refresh_token" },
+      { type: "password", key: "apiKey", message: "API key（发请求用，必填）", placeholder: "sk-…" },
+    ],
+    async authorize(inputs) {
+      const accessToken = String(inputs?.accessToken ?? "").trim()
+      const refreshToken = String(inputs?.refreshToken ?? "").trim()
+      const key = String(inputs?.apiKey ?? "").trim()
+      if (!accessToken) return { type: "failed", error: "缺少 access_token" }
+      if (!key) return { type: "failed", error: "缺少 API key（签到用网页令牌，发请求用 API key）" }
+
+      let email
+      try {
+        const me = await panelRequest(panelBase, "/auth/me", { token: accessToken, ua })
+        if (!panelSucceeded(me)) return { type: "failed", error: `网页令牌无效：${me.message ?? `HTTP ${me.status}`}` }
+        email = typeof me.data?.email === "string" ? me.data.email : undefined
+      } catch (err) {
+        return { type: "failed", error: `无法访问面板：${err?.message ?? err}` }
+      }
+
+      const accountId = email ?? (await tokenFingerprintId(accessToken))
+      return {
+        type: "success",
+        key,
+        ...(accountId ? { accountId } : {}),
+        metadata: { ...(email ? { email } : {}), accessToken, panelToken: accessToken, refreshToken },
+      }
+    },
+  }
+}
+
 export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
@@ -1031,13 +1231,16 @@ export const _internal = {
   resetEscalations,
 }
 
-export const XingchiPlugin = async (_input, options) => {
+export const XingchiPlugin = async (input, options) => {
   const baseUrl = options?.baseUrl ?? BASE_URL
   // options.userAgent：预设名或完整 UA 字符串。选了预设就一定用它，
   // 不选则沿用上游 agent 自带的 UA（若网关放行）。
   const userAgent = resolveUserAgent(options?.userAgent)
   // options.turnGuard：false 关闭轮次折叠；对象覆盖阈值等参数（见 README）。
   const turnGuard = resolveTurnGuard(options?.turnGuard)
+  const panelBase = panelBaseFrom(baseUrl)
+  // options.checkinEnabled：false 时宿主调签到直接返回 inactive，不发请求。
+  const checkinEnabled = options?.checkinEnabled !== false
 
   return {
     config: async (cfg) => {
@@ -1052,7 +1255,15 @@ export const XingchiPlugin = async (_input, options) => {
 
     auth: {
       provider: PROVIDER,
-      methods: [{ type: "api", label: "Xingchi API key", placeholder: "sk-…" }],
+      methods: [
+        { type: "api", label: "Xingchi API key", placeholder: "sk-…" },
+        tokenLoginMethod({ panelBase, ua: pickUserAgent(null, userAgent) }),
+      ],
+      // 每日签到：宿主每个北京日调一次。只有带网页令牌的账号能签。
+      async checkin(getAuth) {
+        if (!checkinEnabled) return { outcome: "inactive", message: "已在插件选项里关闭自动签到（checkinEnabled=false）" }
+        return runPanelCheckin({ panelBase, ua: pickUserAgent(null, userAgent), auth: await getAuth(), input })
+      },
       // 网关额度：/v1/usage 返回 quota {limit, used, remaining, unit}
       async usage(getAuth) {
         const auth = await getAuth()

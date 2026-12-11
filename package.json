@@ -33,6 +33,7 @@
       "icon": "icon.svg"
     },
     "options": {
+      "checkinEnabled": true,
       "turnGuard": {
         "enabled": true,
         "onLimit": "fold",
