@@ -24,10 +24,20 @@ magpie plugin add ./magpie-plugin-xingchi
 
 ## 选 UA
 
-网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」：
+网关按 UA 第一段放行客户端，UA 就是「用哪个客户端身份访问网关」。
+
+> **改插件选项前先看这条**：`magpie plugin options <插件> <json>` 是**整体覆盖写入**，不是
+> 合并；无参的 `plugin options` 也不能查询当前值（读用 `magpie plugin list --json`）。
+> 直接写 `'{"userAgent":"claude"}'` 会把 `turnGuard` / `baseUrl` 等其他字段一起清掉。
+> 正确做法是读 → 改字段 → 整体写回。
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
+# 读当前选项（spec 的实际取值以这条命令的输出为准）
+magpie plugin list --json | jq '.plugins[] | select(.spec | test("magpie-plugin-xingchi")) | .options'
+
+# 只改 userAgent，其余字段原样保留
+opts=$(magpie plugin list --json | jq -c '.plugins[] | select(.spec | test("magpie-plugin-xingchi")) | .options // {}')
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.userAgent = "claude"')"
 ```
 
 可用预设：`opencode`（默认）、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
@@ -61,7 +71,9 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'
 
 #### 选 UA
 
-UA 就是「用哪个客户端身份访问网关」，所以插件把它做成可选项：
+UA 就是「用哪个客户端身份访问网关」，所以插件把它做成可选项。下面两条是**整体覆盖**写法的
+样子（会清掉其他选项）；要保留 `turnGuard` 等字段，按上面「选 UA」一节的读 → 改 → 写回
+写法把 `userAgent` 换成对应值：
 
 ```sh
 # 预设名（客户端名 + 该客户端的真实版本格式）
@@ -193,13 +205,20 @@ compaction:
 插件没有给 provider 配 `remoteCompaction`：网关是否提供原生压缩端点未经证实，需要网关
 原文/文档才能决定。
 
-```sh
-# 关闭
-magpie plugin options magpie-plugin-xingchi '{"turnGuard":false}'
+> 选项是**整包覆盖**写的（见「选 UA」一节的说明）：改 `turnGuard` 要读 → 改 → 整体写回，
+> 否则 `userAgent` / `baseUrl` 会被清掉。
 
-# 改阈值 / 切到轻量交接模式（默认只保留最近 12 轮，摘要标记为会话交接单）
-magpie plugin options magpie-plugin-xingchi '{"turnGuard":{"maxTurns":80,"keepRecentTurns":25}}'
-magpie plugin options magpie-plugin-xingchi '{"turnGuard":{"mode":"handoff"}}'
+```sh
+opts=$(magpie plugin list --json | jq -c '.plugins[] | select(.spec | test("magpie-plugin-xingchi")) | .options // {}')
+
+# 开日志 / 调阈值 / 切模式 / 无损归档：都只动 turnGuard
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.turnGuard = ((.turnGuard // {}) + {log: true})')"
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.turnGuard = ((.turnGuard // {}) + {maxTurns: 80, keepRecentTurns: 25})')"
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.turnGuard = ((.turnGuard // {}) + {onLimit: "compact"})')"
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.turnGuard = ((.turnGuard // {}) + {digest: "lossless"})')"
+
+# 关闭（同样整体写回，保留其他字段）
+magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.turnGuard = false')"
 ```
 
 | 参数 | 默认 | 作用 |
