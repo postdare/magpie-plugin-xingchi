@@ -129,14 +129,12 @@ async function save(values) {
   }
   try {
     await magpie.ready
-    let current = {}
-    try {
-      current = (await magpie.options.get()) ?? {}
-    } catch {}
+    // 读失败必须中止：拿不到现有选项就写回，会把 userAgent / baseUrl 等一起抹掉。
+    const current = (await magpie.options.get()) ?? {}
     await magpie.options.set(mergeOptions(current, normalizeTurnGuard(values)))
     toast("已保存，下一个请求起生效")
   } catch (err) {
-    // 写失败不能静默：否则用户点了保存既没提示也没报错。
+    // 读或写失败都不能静默：否则用户点了保存既没提示也没报错。
     toast(`保存失败：${err?.message ?? err}`)
   }
 }
